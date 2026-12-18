@@ -220,6 +220,10 @@ int fs_utimens(const char* path, const struct timespec tv[2],
 // on a path with no open handle, e.g. from ftruncate(2) on a different fd).
 
 int fs_truncate(const char* path, off_t size, struct fuse_file_info* fi) {
+  if (size < 0) return -EINVAL;
+
+  const uint64_t new_len = static_cast<uint64_t>(size);
+  if (new_len > util::fs::MAX_PLAIN_LEN) return -EFBIG;
   // ── Obtain FH ──────────────────────────────────────────────────────────
   FH* fh = (fi && fi->fh) ? reinterpret_cast<FH*>(fi->fh) : nullptr;
 
@@ -245,7 +249,6 @@ int fs_truncate(const char* path, off_t size, struct fuse_file_info* fi) {
     const uint64_t ondisk_len = util::enc::be64toh_u64(h.plain_len_be);
 
     int err = 0;
-    // Menggunakan fs::make_fh (bukan util::fs) setelah keyword static dihapus di io.cpp
     temp_fh = util::fs::make_fh(fd.get(), h, oflags, ondisk_len, err);
     if (!temp_fh) return err;
 
@@ -257,7 +260,6 @@ int fs_truncate(const char* path, off_t size, struct fuse_file_info* fi) {
   std::unique_lock lk(fh->shared->mtx_);
 
   const uint64_t old_len = fh->shared->plain_len_unlocked();
-  const uint64_t new_len = static_cast<uint64_t>(size);
   if (new_len == old_len) return 0;
 
   const uint32_t csz = fh->chunk_sz;

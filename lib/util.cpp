@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <linux/openat2.h>
+#include <openssl/crypto.h>
 #include <pwd.h>
 #include <sys/random.h>
 #include <sys/stat.h>
@@ -77,7 +78,16 @@ int write_chunk(::fs::FH &fh, uint64_t idx, const std::vector<uint8_t> &pbuf, si
 }
 
 int grow_zero(::fs::FH &fh, uint64_t old_len, uint64_t new_len){
+    if (new_len > MAX_PLAIN_LEN) return -EFBIG;
+    if (new_len <= old_len) return 0;
+
     const uint32_t csz = fh.chunk_sz;
+    std::vector<uint8_t> pbuf(csz);
+    struct Scrub {
+        std::vector<uint8_t>& b;
+        ~Scrub() { OPENSSL_cleanse(b.data(), b.size()); }
+    } scrub{pbuf};
+
     for(uint64_t pos = old_len; pos < new_len;){
         const uint64_t idx      = chunk_index(pos, csz);
         const size_t off_in     = chunk_off(pos, csz);
@@ -85,7 +95,7 @@ int grow_zero(::fs::FH &fh, uint64_t old_len, uint64_t new_len){
         const uint64_t ch_start = pos - off_in;
         const size_t ex_len     = ch_start < old_len ?
             static_cast<size_t>(std::min<uint64_t>(csz, old_len - ch_start)) : 0;
-        std::vector<uint8_t> pbuf(csz, 0);
+        std::fill(pbuf.begin(), pbuf.end(), uint8_t{0});
         if(ex_len > 0)
             if(int rc = read_chunk(fh, idx, ex_len, pbuf); rc != 0) return rc;
         if(int rc = write_chunk(fh, idx, pbuf, std::max(ex_len, off_in + fill)); rc != 0) return rc;
@@ -383,6 +393,7 @@ int build_nonce(uint8_t nonce[::enc::NONCE_SIZE], uint64_t chunk_idx) noexcept {
   // nonce = random[8] || be32(chunk_idx & 0xFFFFFFFF)
   // Using the low 32 bits of chunk_idx is safe: a single file can hold at
   // most 2^32 * CHUNK_SIZE = 256 TiB of data before the index wraps.
+  if (chunk_idx > UINT32_MAX) return -1;
   if (fill_rand(nonce, 8) != 0) return -1;
   const uint32_t idx32 = static_cast<uint32_t>(chunk_idx & 0xFFFFFFFFu);
   nonce[8]  = static_cast<uint8_t>(idx32 >> 24);

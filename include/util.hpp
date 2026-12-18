@@ -124,6 +124,13 @@ unique_fd validate_root_path(const char* path);
 // ────────────────────────────────────────────────────────────────────────────
 namespace util::fs {
 
+// Chunk index feeds the nonce as a 32-bit vaule, so a file holds at most 
+// 2^32 chunks. 64 KiB chunks that is 2^48 bytes = 256 TiB.
+inline constexpr uint64_t MAX_PLAIN_LEN = 
+    (uint64_t{1} << 32) * ::enc::CHUNK_SIZE;
+
+static_assert(MAX_PLAIN_LEN == (uint64_t{1} << 48), "expected 256 TiB cap");
+
 int read_chunk(::fs::FH& fh, uint64_t idx, size_t ex_len, std::vector<uint8_t>& pbuf);
 int write_chunk(::fs::FH& fh, uint64_t idx, const std::vector<uint8_t>& pbuf, size_t plain_len);
 int grow_zero(::fs::FH& fh, uint64_t old_len, uint64_t new_len);

@@ -222,6 +222,7 @@ int fs_write(const char* /*path*/, const char* buf, size_t size, off_t offset,
              struct fuse_file_info* fi) {
   auto* fh = reinterpret_cast<FH*>(fi->fh);
   if (!fh || !fh->wr) return -EBADF;
+  if (offset < 0) return -EINVAL;
 
   std::unique_lock lk(fh->shared->mtx_);
   uint64_t cur_len = fh->shared->plain_len_unlocked();
@@ -230,7 +231,13 @@ int fs_write(const char* /*path*/, const char* buf, size_t size, off_t offset,
   const uint64_t start_off = (fh->oflags & O_APPEND)
                            ? cur_len
                            : static_cast<uint64_t>(offset);
+  if(start_off > util::fs::MAX_PLAIN_LEN || 
+     size > util::fs::MAX_PLAIN_LEN - start_off)
+      return -EFBIG;
 
+  const uint64_t end_pos = start_off + static_cast<uint64_t>(size);
+  if(size == 0) return 0;
+  
   if (size > std::numeric_limits<uint64_t>::max() - start_off)
     return -EFBIG;
   
@@ -303,7 +310,6 @@ int fs_write(const char* /*path*/, const char* buf, size_t size, off_t offset,
     chunk_off_ = 0;
   }
 
-  const uint64_t end_pos = start_off + static_cast<uint64_t>(size);
   if (end_pos > cur_len) {
     fh->shared->set_plain_len_unlocked(end_pos);
     if (util::fs::update_plain_len(fh->fd.get(), end_pos) != 0)
