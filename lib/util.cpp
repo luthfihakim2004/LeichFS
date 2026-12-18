@@ -104,18 +104,18 @@ int grow_zero(::fs::FH &fh, uint64_t old_len, uint64_t new_len){
     return 0;
 }
 
-std::unique_ptr<::fs::FH> make_fh(int         fd_raw,
+std::unique_ptr<::fs::FH> make_fh(util::unique_fd         fd,
                                    const  ::enc::Header& h,
                                    int         oflags,
                                    uint64_t    init_len,
                                    int&        out_err) {
   auto fh = std::make_unique<::fs::FH>();
-  fh->fd      = util::unique_fd{fd_raw};
+  fh->fd      = std::move(fd);
   fh->oflags  = oflags;
   fh->chunk_sz = h.chunk_sz;
   fh->wr      = (oflags & O_ACCMODE) != O_RDONLY;
 
-  fh->shared = ::fs::ctx()->registry.acquire(fd_raw, init_len);
+  fh->shared = ::fs::ctx()->registry.acquire(fh->fd.get(), init_len);
   if (!fh->shared) { out_err = -EIO; return nullptr; }
 
   // Derive per-file key material from the master key (stored in FSCtx)

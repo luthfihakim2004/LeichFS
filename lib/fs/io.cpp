@@ -77,10 +77,9 @@ int fs_create(const char* path, mode_t mode, struct fuse_file_info* fi) {
   if (enc::write_header(fd.get(), h) != 0) return -EIO;
 
   int err = 0;
-  auto fh = util::fs::make_fh(fd.get(), h, oflags, /*init_len=*/0, err);
+  auto fh = util::fs::make_fh(std::move(fd), h, oflags, /*init_len=*/0, err);
   if (!fh) return err;
 
-  (void)fd.release();  // ownership transferred into fh->fd
   fi->fh = reinterpret_cast<uint64_t>(fh.release());
   return 0;
 }
@@ -124,23 +123,22 @@ int fs_open(const char* path, struct fuse_file_info* fi) {
   const uint64_t ondisk_len = util::enc::be64toh_u64(h.plain_len_be);
 
   int err = 0;
-  auto fh = util::fs::make_fh(fd.get(), h, fi->flags, ondisk_len, err);
+  auto fh = util::fs::make_fh(std::move(fd), h, fi->flags, ondisk_len, err);
   if (!fh) return err;
 
   // Apply O_TRUNC: zero the logical length and punch off ciphertext.
   if (fh->wr && (fi->flags & O_TRUNC)) {
     std::unique_lock lk(fh->shared->mtx_);
 
-    if (::ftruncate(fd.get(), static_cast<off_t>(enc::HEADER_SIZE)) == -1)
+    if (::ftruncate(fh->fd.get(), static_cast<off_t>(enc::HEADER_SIZE)) == -1)
         return -errno;
 
-    if (int rc = util::fs::update_plain_len(fd.get(), 0); rc != 0)
+    if (int rc = util::fs::update_plain_len(fh->fd.get(), 0); rc != 0)
         return rc;
 
     fh->shared->set_plain_len_unlocked(0);
   }
 
-  (void)fd.release();
   fi->fh = reinterpret_cast<uint64_t>(fh.release());
   return 0;
 }

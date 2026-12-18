@@ -249,10 +249,9 @@ int fs_truncate(const char* path, off_t size, struct fuse_file_info* fi) {
     const uint64_t ondisk_len = util::enc::be64toh_u64(h.plain_len_be);
 
     int err = 0;
-    temp_fh = util::fs::make_fh(fd.get(), h, oflags, ondisk_len, err);
+    temp_fh = util::fs::make_fh(std::move(fd), h, oflags, ondisk_len, err);
     if (!temp_fh) return err;
 
-    (void)fd.release();
     fh = temp_fh.get();
   }
 

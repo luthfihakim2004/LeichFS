@@ -138,12 +138,12 @@ int grow_zero(::fs::FH& fh, uint64_t old_len, uint64_t new_len);
 // Build and return a fully initialised FH on the heap, or nullptr on any error
 // (errno / *out_err set to a negative FUSE errno on failure).
 //
-// fd_raw    : already-opened O_RDWR fd; ownership transfers into the returned FH.
-// h         : validated header read from fd_raw.
+// fd        : already-opened O_RDWR fd; ownership transfers into the returned FH
+// h         : validated header read from fd.
 // oflags    : the original fi->flags from the FUSE call.
 // init_len  : the plaintext length to initialise shared state with.
 // out_err   : set to a negative errno on failure.
-std::unique_ptr<::fs::FH> make_fh(int         fd_raw,
+std::unique_ptr<::fs::FH> make_fh(util::unique_fd fd,
                                    const ::enc::Header& h,
                                    int         oflags,
                                    uint64_t    init_len,
