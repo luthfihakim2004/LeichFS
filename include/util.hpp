@@ -149,9 +149,14 @@ std::unique_ptr<::fs::FH> make_fh(util::unique_fd fd,
                                    uint64_t    init_len,
                                    int&        out_err);
 
-// Retry-on-EINTR pread/pwrite that treat short results as errors (return < n).
+// Retry-on-EINTR pread/pwrite that returns the byte count.
 ssize_t full_pread (int fd, void*       buf, size_t n, off_t offset);
 ssize_t full_pwrite(int fd, const void* buf, size_t n, off_t offset);
+
+// Transfer exact n bytes. Ret 0 on success, -errno on syscall error
+// -EIO on short transfer
+int pread_exact (int fd, void*       buf, size_t n, off_t off);
+int pwrite_exact(int fd, const void* buf, size_t n, off_t off);
 
 // Chunk arithmetic (all sizes in plaintext bytes).
 uint64_t chunk_index    (uint64_t offset, size_t chunk_sz);

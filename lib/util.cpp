@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdio>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -10,11 +11,13 @@
 #include <linux/openat2.h>
 #include <openssl/crypto.h>
 #include <pwd.h>
+#include <string>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #include "enc/header.hpp"
@@ -46,13 +49,12 @@ unique_fd validate_root_path(const char* path) {
 namespace util::fs {
 
 int read_chunk(::fs::FH &fh, uint64_t idx, size_t ex_len, std::vector<uint8_t> &pbuf){
-    if(pbuf.size() > ex_len) pbuf.resize(ex_len);
+    if(pbuf.size() < ex_len) return -EINVAL;
 
     const size_t clen = ::enc::NONCE_SIZE + ex_len + ::enc::TAG_SIZE;
     std::vector<uint8_t> cbuf(clen);
-    if(full_pread(fh.fd.get(), cbuf.data(), clen,
-                static_cast<off_t>(cipher_chunk_off(idx, fh.chunk_sz))) != static_cast<ssize_t>(clen))
-        return -EIO;
+    if (int rc = pread_exact(fh.fd.get(), cbuf.data(), clen, static_cast<off_t>(cipher_chunk_off(idx, fh.chunk_sz))); rc != 0) 
+        return rc;
     uint8_t aad[::enc::AAD_PREFIX_LEN + 8];
     enc::build_aad(aad, fh.aad_prefix, idx);
     return ::enc::aesgcm_decrypt(fh.dec_ctx.get(), fh.file_key.data(), cbuf.data(),
@@ -62,6 +64,7 @@ int read_chunk(::fs::FH &fh, uint64_t idx, size_t ex_len, std::vector<uint8_t> &
 }
 
 int write_chunk(::fs::FH &fh, uint64_t idx, const std::vector<uint8_t> &pbuf, size_t plain_len){
+    if(pbuf.size() < plain_len) return -EINVAL;
     const size_t wlen = ::enc::NONCE_SIZE + plain_len + ::enc::TAG_SIZE;
     std::vector<uint8_t> cbuf(wlen);
     if(enc::build_nonce(cbuf.data(), idx) != 0) return -EIO;
@@ -72,8 +75,8 @@ int write_chunk(::fs::FH &fh, uint64_t idx, const std::vector<uint8_t> &pbuf, si
                 cbuf.data() + ::enc::NONCE_SIZE,
                 cbuf.data() + ::enc::NONCE_SIZE + plain_len) != 0)
         return -EIO;
-    if(full_pwrite(fh.fd.get(), cbuf.data(), wlen, static_cast<off_t>(cipher_chunk_off(idx, fh.chunk_sz))) != static_cast<ssize_t>(wlen))
-        return -EIO;
+    if (int rc = pwrite_exact(fh.fd.get(), cbuf.data(), wlen, static_cast<off_t>(cipher_chunk_off(idx, fh.chunk_sz))); rc != 0) 
+        return rc;
     return 0;
 }
 
@@ -182,6 +185,18 @@ ssize_t full_pwrite(int fd, const void* buf, size_t n, off_t offset) {
     done += static_cast<size_t>(w);
   }
   return static_cast<ssize_t>(done);
+}
+
+int pread_exact(int fd, void *buf, size_t n, off_t off){
+    const ssize_t r = full_pread(fd, buf, n, off);
+    if (r < 0) return -errno;
+    return static_cast<size_t>(r) == n ? 0 : -EIO;
+}
+
+int pwrite_exact(int fd, const void *buf, size_t n, off_t off){
+    const ssize_t w = full_pwrite(fd, buf, n, off);
+    if (w < 0) return -errno;
+    return static_cast<size_t>(w) == n ? 0 : -EIO;
 }
 
 uint64_t chunk_index(uint64_t offset, size_t chunk_sz) {
@@ -390,12 +405,10 @@ int load_master_key_from_file(const char* path,
 }
 
 int build_nonce(uint8_t nonce[::enc::NONCE_SIZE], uint64_t chunk_idx) noexcept {
-  // nonce = random[8] || be32(chunk_idx & 0xFFFFFFFF)
-  // Using the low 32 bits of chunk_idx is safe: a single file can hold at
-  // most 2^32 * CHUNK_SIZE = 256 TiB of data before the index wraps.
+  // nonce = random[8] || be32(chunk_idx)
   if (chunk_idx > UINT32_MAX) return -1;
   if (fill_rand(nonce, 8) != 0) return -1;
-  const uint32_t idx32 = static_cast<uint32_t>(chunk_idx & 0xFFFFFFFFu);
+  const uint32_t idx32 = static_cast<uint32_t>(chunk_idx);
   nonce[8]  = static_cast<uint8_t>(idx32 >> 24);
   nonce[9]  = static_cast<uint8_t>(idx32 >> 16);
   nonce[10] = static_cast<uint8_t>(idx32 >>  8);

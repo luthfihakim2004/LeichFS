@@ -8,6 +8,7 @@
 #include <iterator>
 #include <limits.h>
 #include <memory>
+#include <openssl/crypto.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
@@ -44,8 +45,8 @@ int fs_getattr(const char* path, struct stat* st, struct fuse_file_info* /*fi*/)
     if (!fd) return -errno;
 
     enc::Header h{};
-    if (enc::read_header(fd.get(), h) == 0)
-      st->st_size = static_cast<off_t>(util::enc::be64toh_u64(h.plain_len_be));
+    if (enc::read_header(fd.get(), h) != 0) return -EIO;
+    st->st_size = static_cast<off_t>(util::enc::be64toh_u64(h.plain_len_be));
     // fd closed automatically by ~unique_fd()
   }
 
@@ -61,7 +62,8 @@ int fs_readlink(const char* path, char* buf, size_t size) {
       return rc;
 
   char tmp[PATH_MAX];
-  ssize_t n = ::readlinkat(pp.dirfd.get(), pp.leaf.c_str(), tmp, sizeof(tmp) - 1);
+  const char *item = pp.leaf.empty() ? "." : pp.leaf.c_str();
+  ssize_t n = ::readlinkat(pp.dirfd.get(), item, tmp, sizeof(tmp) - 1);
   if (n == -1) return -errno;
   tmp[n] = '\0';
 
@@ -94,13 +96,13 @@ int fs_readdir(const char* path, void* buf, fuse_fill_dir_t filler,
   // fdopendir now owns the fd — prevent double-close.
   (void)dfd.release();
 
-  filler(buf, ".",  nullptr, 0, static_cast<fuse_fill_dir_flags>(0));
-  filler(buf, "..", nullptr, 0, static_cast<fuse_fill_dir_flags>(0));
-
-  errno = 0;
+  if (filler(buf, ".",  nullptr, 0, static_cast<fuse_fill_dir_flags>(0))) return 0;
+  if (filler(buf, "..",  nullptr, 0, static_cast<fuse_fill_dir_flags>(0))) return 0;
+  
   for (;;) {
+    errno = 0;
     struct dirent* de = ::readdir(dp.get());
-    if (!de) break;
+    if (!de) return errno ? -errno : 0;
 
     if (de->d_name[0] == '.' &&
        (de->d_name[1] == '\0' ||
@@ -123,8 +125,9 @@ int fs_readdir(const char* path, void* buf, fuse_fill_dir_t filler,
         default:
             if (::fstatat(::dirfd(dp.get()), de->d_name,
                           &st, AT_SYMLINK_NOFOLLOW) == 0)
-              has_stat = true;
-            else if (errno == ENOENT) continue;
+                has_stat = true;
+             else if (errno == ENOENT) continue;
+            
             break;
     }
 
@@ -133,8 +136,6 @@ int fs_readdir(const char* path, void* buf, fuse_fill_dir_t filler,
                0, static_cast<fuse_fill_dir_flags>(0)))
       return 0;
   }
-
-  return errno ? -errno : 0;
 }
 
 
@@ -191,7 +192,7 @@ int fs_chmod(const char* path, mode_t mode, struct fuse_file_info* /*fi*/) {
   if (int rc = util::fs::walk_parent(ctx()->rootfd.get(), path, pp); rc != 0)
     return rc;
   const char* item = pp.leaf.empty() ? "." : pp.leaf.c_str();
-  return ::fchmodat(pp.dirfd.get(), item, mode, 0) == -1 ? -errno : 0;
+  return ::fchmodat(pp.dirfd.get(), item, mode, AT_SYMLINK_NOFOLLOW) == -1 ? -errno : 0;
 }
 
 int fs_chown(const char* path, uid_t uid, gid_t gid, struct fuse_file_info* /*fi*/) {
@@ -216,8 +217,20 @@ int fs_utimens(const char* path, const struct timespec tv[2],
 
 // ── fs_truncate ───────────────────────────────────────────────────────────────
 //
-// Called with fi->fh set (file is open) or fi == nullptr / fi->fh == 0 (called
-// on a path with no open handle, e.g. from ftruncate(2) on a different fd).
+// TODO (crash-atomicity):
+// Shrink currently truncates ciphertext before updating the header length.
+// This can leave the on-disk header advertising old_len if the header update fails 
+// or crashes after ftruncate().
+//
+// Ordering plan:
+// - Prepare the surviving partial chunk (if any)
+// - Commit new_len to the header
+// - Update shared in-memory length
+// - Truncate excess ciphertext
+//
+// Caveat: rewriting the surviving partial chunk befor committing
+// can corrupt the old logical file if the operation fails or crashes.
+// A transactional solution is needed to make partial-chunk shrink crash-safe
 
 int fs_truncate(const char* path, off_t size, struct fuse_file_info* fi) {
   if (size < 0) return -EINVAL;
@@ -226,6 +239,7 @@ int fs_truncate(const char* path, off_t size, struct fuse_file_info* fi) {
   if (new_len > util::fs::MAX_PLAIN_LEN) return -EFBIG;
   // ── Obtain FH ──────────────────────────────────────────────────────────
   FH* fh = (fi && fi->fh) ? reinterpret_cast<FH*>(fi->fh) : nullptr;
+  if (fh && !fh->wr) return -EBADF;
 
   // If we don't have an open FH, build a temporary one on the stack.
   // unique_ptr so ~FH() runs (zeroes key, closes fd) on every exit path.
@@ -236,7 +250,8 @@ int fs_truncate(const char* path, off_t size, struct fuse_file_info* fi) {
       return rc;
 
     // Force O_RDWR so make_fh can write
-    int oflags = O_RDWR | O_CLOEXEC | O_NOFOLLOW;
+    // Add fstat check for clearer error message later
+    int oflags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
     util::unique_fd fd{::openat(pp.dirfd.get(),
                                 pp.leaf.empty() ? "." : pp.leaf.c_str(),
                                 oflags)};
@@ -276,8 +291,14 @@ int fs_truncate(const char* path, off_t size, struct fuse_file_info* fi) {
           : 0;
 
       std::vector<uint8_t> pbuf(ex_len);
+      struct Scrub {
+          std::vector<uint8_t>& b;
+          ~Scrub() { OPENSSL_cleanse(b.data(), b.size()); }
+      } scrub{pbuf};
+
       if (ex_len > 0) 
           if (int rc = util::fs::read_chunk(*fh, last_chunk, ex_len, pbuf); rc != 0) return rc;
+      if (tail_len < pbuf.size()) { OPENSSL_cleanse(pbuf.data() + tail_len, pbuf.size() - tail_len); }
       pbuf.resize(tail_len);
       if (int rc = util::fs::write_chunk(*fh, last_chunk, pbuf, tail_len); rc != 0) return rc;
 
@@ -297,9 +318,13 @@ int fs_truncate(const char* path, off_t size, struct fuse_file_info* fi) {
   }
 
   // ── Commit new logical length ─────────────────────────────────────────
+  if (int rc = util::fs::update_plain_len(fh->fd.get(), new_len); rc != 0){
+      // Shrink may already have removed ciphertext.
+      // Keep shared state consitent with the backing file even on failure
+      if (new_len < old_len) fh->shared->set_plain_len_unlocked(new_len);
+      return rc;
+  };
   fh->shared->set_plain_len_unlocked(new_len);
-  if (util::fs::update_plain_len(fh->fd.get(), new_len) != 0)
-    return -EIO;
 
   return 0;
   // temp_fh (if created) is destroyed here: ~FH() closes fd and zeroes key.

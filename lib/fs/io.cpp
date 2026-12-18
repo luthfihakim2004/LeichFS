@@ -50,6 +50,7 @@ int fs_create(const char* path, mode_t mode, struct fuse_file_info* fi) {
   util::parent_path pp;
   if (int rc = util::fs::walk_parent(ctx()->rootfd.get(), path, pp); rc != 0)
     return rc;
+  if (pp.leaf.empty() || pp.leaf == "." || pp.leaf == "..") return -EINVAL;
 
   // Build backing-fd flags.
   // O_ACCMODE is cleared and O_RDWR forced to enforce read-modify-write.
@@ -58,27 +59,32 @@ int fs_create(const char* path, mode_t mode, struct fuse_file_info* fi) {
   // and all chunk positions.  FUSE handles append ordering itself by passing the
   // correct offset to fs_write.
   int oflags = fi->flags & ~(O_ACCMODE | O_APPEND | O_TRUNC);
-  oflags |= O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW;
-  if (fi->flags & O_EXCL) oflags |= O_EXCL;
+  // open(O_CREAT) without O_EXCL may exists if another proccess create
+  // between kernel's lookup and CREATE (rare case)
+  oflags |= O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW;
 
   util::unique_fd fd{::openat(pp.dirfd.get(),
                               pp.leaf.empty() ? "." : pp.leaf.c_str(),
                               oflags, mode)};
   if (!fd) return -errno;
 
+  auto cleanup = [&]() {
+      ::unlinkat(pp.dirfd.get(), pp.leaf.c_str(), 0);
+  };
+
   // Initialise on-disk header.
   enc::Header h{};
   std::memcpy(h.magic, "LEICHFSX", 8);
   h.version  = enc::ENC_VERSION;
   h.chunk_sz = enc::CHUNK_SIZE;
-  if (util::enc::fill_rand(h.salt, enc::SALT_SIZE) != 0) return -EIO;
+  if (util::enc::fill_rand(h.salt, enc::SALT_SIZE) != 0) { cleanup(); return -EIO; }
   h.plain_len_be = util::enc::htobe_u64(0);
 
-  if (enc::write_header(fd.get(), h) != 0) return -EIO;
+  if (enc::write_header(fd.get(), h) != 0) { const int e = errno; cleanup(); return -(e ? e : EIO); } 
 
   int err = 0;
-  auto fh = util::fs::make_fh(std::move(fd), h, oflags, /*init_len=*/0, err);
-  if (!fh) return err;
+  auto fh = util::fs::make_fh(std::move(fd), h, fi->flags, /*init_len=*/0, err);
+  if (!fh) { cleanup(); return err; }
 
   fi->fh = reinterpret_cast<uint64_t>(fh.release());
   return 0;
@@ -184,9 +190,7 @@ int fs_read(const char* /*path*/, char* buf, size_t size, off_t offset,
     const size_t want = std::min(plain_len - src_off, to_read - done);
     const size_t clen = enc::NONCE_SIZE + plain_len + enc::TAG_SIZE;
 
-    if (util::fs::full_pread(fh->fd.get(), cbuf.data(), clen, 
-                static_cast<off_t>(util::fs::cipher_chunk_off(chunk_idx, csz))) != static_cast<ssize_t>(clen))
-        return -EIO;
+    if (int rc = util::fs::pread_exact(fh->fd.get(), cbuf.data(), clen, static_cast<off_t>(util::fs::cipher_chunk_off(chunk_idx, csz))); rc != 0) return rc;
 
     uint8_t aad[enc::AAD_PREFIX_LEN + 8];
     make_aad(*fh, chunk_idx, aad);
@@ -236,14 +240,10 @@ int fs_write(const char* /*path*/, const char* buf, size_t size, off_t offset,
   const uint64_t end_pos = start_off + static_cast<uint64_t>(size);
   if(size == 0) return 0;
   
-  if (size > std::numeric_limits<uint64_t>::max() - start_off)
-    return -EFBIG;
-  
-  if (size == 0) return 0;
   if (start_off > cur_len){
       if (int rc = util::fs::grow_zero(*fh, cur_len, start_off); rc != 0) return rc;
+      if (int rc = util::fs::update_plain_len(fh->fd.get(), start_off); rc != 0) return rc;
       fh->shared->set_plain_len_unlocked(start_off);
-      if (util::fs::update_plain_len(fh->fd.get(), start_off) != 0) return -EIO;
       cur_len = start_off;
   }
 
@@ -275,9 +275,8 @@ int fs_write(const char* /*path*/, const char* buf, size_t size, off_t offset,
     if (ex_len > 0 && !replaces_all){
         const size_t clen = enc::NONCE_SIZE + ex_len + enc::TAG_SIZE;
 
-        if (util::fs::full_pread(fh->fd.get(), cbuf.data(), clen,
-                    static_cast<off_t>(util::fs::cipher_chunk_off(chunk_idx, csz))) != static_cast<ssize_t>(clen))
-            return -EIO;
+        if (int rc = util::fs::pread_exact(fh->fd.get(), cbuf.data(), clen, static_cast<off_t>(util::fs::cipher_chunk_off(chunk_idx, csz))); rc != 0)
+            return rc;
 
         uint8_t aad[enc::AAD_PREFIX_LEN + 8];
         make_aad(*fh, chunk_idx, aad);
@@ -299,7 +298,8 @@ int fs_write(const char* /*path*/, const char* buf, size_t size, off_t offset,
                 cbuf.data() + enc::NONCE_SIZE, cbuf.data() + enc::NONCE_SIZE + out_plen  ) != 0)
         return -EIO;
 
-    if (util::fs::full_pwrite(fh->fd.get(), cbuf.data(), wlen, static_cast<off_t>(util::fs::cipher_chunk_off(chunk_idx, csz))) != static_cast<ssize_t>(wlen)) return -EIO;
+    if (int rc = util::fs::pwrite_exact(fh->fd.get(), cbuf.data(), wlen, static_cast<off_t>(util::fs::cipher_chunk_off(chunk_idx, csz))); rc != 0) 
+        return rc;
 
     in          += can;
     remaining   -= can;
@@ -309,9 +309,8 @@ int fs_write(const char* /*path*/, const char* buf, size_t size, off_t offset,
   }
 
   if (end_pos > cur_len) {
+    if (int rc = util::fs::update_plain_len(fh->fd.get(), end_pos); rc != 0) return rc;
     fh->shared->set_plain_len_unlocked(end_pos);
-    if (util::fs::update_plain_len(fh->fd.get(), end_pos) != 0)
-      return -EIO;
   }
 
   return static_cast<int>(size);
@@ -402,9 +401,8 @@ int fs_fallocate(const char* /*path*/, int mode, off_t offset, off_t length,
     if (new_end <= cur_len) return 0;
 
     if (int rc = util::fs::grow_zero(*fh, cur_len, new_end); rc != 0) return rc;
+    if (int rc = util::fs::update_plain_len(fh->fd.get(), new_end); rc != 0) return rc;
     fh->shared->set_plain_len_unlocked(new_end);
-    if (util::fs::update_plain_len(fh->fd.get(), new_end) != 0)
-      return -EIO;
 
     return 0;
 }
