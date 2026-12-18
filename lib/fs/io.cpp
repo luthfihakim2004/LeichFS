@@ -389,6 +389,9 @@ int fs_fallocate(const char* /*path*/, int mode, off_t offset, off_t length,
     auto* fh = reinterpret_cast<FH*>(fi->fh);
     if (!fh || !fh->wr) return -EBADF;
 
+    if (static_cast<uint64_t>(offset) > util::fs::MAX_PLAIN_LEN ||
+        static_cast<uint64_t>(length) > util::fs::MAX_PLAIN_LEN - static_cast<uint64_t>(offset))
+        return -EFBIG;
     const uint64_t new_end = static_cast<uint64_t>(offset)
                            + static_cast<uint64_t>(length);
 
@@ -398,76 +401,7 @@ int fs_fallocate(const char* /*path*/, int mode, off_t offset, off_t length,
     // Nothing to do if the region is already within the allocated length.
     if (new_end <= cur_len) return 0;
 
-    const uint32_t csz = fh->chunk_sz;
-
-    // Walk every chunk that needs to be (pre-)allocated.
-    // Chunks that already exist are skipped; only chunks beyond cur_len
-    // (or partially filled at the boundary) are written.
-    uint64_t pos = cur_len;
-    while (pos < new_end) {
-      const uint64_t idx     = util::fs::chunk_index(pos, csz);
-      const size_t   off_in  = util::fs::chunk_off(pos, csz);
-      const size_t   fill    = static_cast<size_t>(
-          std::min<uint64_t>(csz - off_in, new_end - pos));
-
-      const uint64_t ch_start = pos - off_in;
-      const size_t   ex_len   = ch_start < cur_len
-          ? static_cast<size_t>(std::min<uint64_t>(csz, cur_len - ch_start))
-          : 0;
-
-      // Build plaintext: decrypt existing prefix if present, zero-fill rest.
-      std::vector<uint8_t> pbuf(csz, 0);
-      if (ex_len > 0) {
-        const uint64_t coffset = util::fs::cipher_chunk_off(idx, csz);
-        const size_t   clen    = enc::NONCE_SIZE + ex_len + enc::TAG_SIZE;
-        std::vector<uint8_t> cbuf(clen);
-
-        if (util::fs::full_pread(fh->fd.get(), cbuf.data(), clen,
-                                 static_cast<off_t>(coffset)) !=
-                static_cast<ssize_t>(clen))
-          return -EIO;
-
-        uint8_t aad[enc::AAD_PREFIX_LEN + 8];
-        make_aad(*fh, idx, aad);
-
-        if (enc::aesgcm_decrypt(fh->dec_ctx.get(),
-                                fh->file_key.data(),
-                                cbuf.data(),
-                                cbuf.data() + enc::NONCE_SIZE, ex_len,
-                                aad, sizeof(aad),
-                                cbuf.data() + enc::NONCE_SIZE + ex_len,
-                                pbuf.data()) != 0)
-          return -EBADMSG;
-      }
-
-      const size_t out_len = std::max(ex_len, off_in + fill);
-
-      // Encrypt and write.
-      const size_t         wlen = enc::NONCE_SIZE + out_len + enc::TAG_SIZE;
-      std::vector<uint8_t> cbuf(wlen);
-      if (util::enc::build_nonce(cbuf.data(), idx) != 0) return -EIO;
-
-      uint8_t aad[enc::AAD_PREFIX_LEN + 8];
-      make_aad(*fh, idx, aad);
-
-      if (enc::aesgcm_encrypt(fh->enc_ctx.get(),
-                              fh->file_key.data(),
-                              cbuf.data(),
-                              pbuf.data(), out_len,
-                              aad, sizeof(aad),
-                              cbuf.data() + enc::NONCE_SIZE,
-                              cbuf.data() + enc::NONCE_SIZE + out_len) != 0)
-        return -EIO;
-
-      const uint64_t coffset = util::fs::cipher_chunk_off(idx, csz);
-      if (util::fs::full_pwrite(fh->fd.get(), cbuf.data(), wlen,
-                                static_cast<off_t>(coffset)) !=
-              static_cast<ssize_t>(wlen))
-        return -EIO;
-
-      pos += fill;
-    }
-
+    if (int rc = util::fs::grow_zero(*fh, cur_len, new_end); rc != 0) return rc;
     fh->shared->set_plain_len_unlocked(new_end);
     if (util::fs::update_plain_len(fh->fd.get(), new_end) != 0)
       return -EIO;
