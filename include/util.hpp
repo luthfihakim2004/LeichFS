@@ -73,6 +73,19 @@ public:
   unique_dir(const unique_dir&)            = delete;
   unique_dir& operator=(const unique_dir&) = delete;
 
+  unique_dir(unique_dir&& other) noexcept : dp_(other.dp_) {
+      other.dp_ = nullptr;
+  }
+
+  unique_dir& operator = (unique_dir&& other) noexcept {
+      if (this != &other) {
+          if (dp_) ::closedir(dp_);
+          dp_ = other.dp_;
+          other.dp_ = nullptr;
+      }
+      return *this;
+  }
+
   DIR* get() const noexcept { return dp_; }
   explicit operator bool() const noexcept { return dp_ != nullptr; }
 
