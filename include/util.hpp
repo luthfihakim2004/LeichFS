@@ -105,6 +105,19 @@ public:
   secure_array(const secure_array&)            = delete;
   secure_array& operator=(const secure_array&) = delete;
 
+  secure_array(secure_array&& other) noexcept : buf_(other.buf_) {
+      OPENSSL_cleanse(other.buf_.data(), other.buf_.size());
+  }
+
+  secure_array& operator = (secure_array&& other) noexcept {
+      if (this != &other){
+          OPENSSL_cleanse(buf_.data(), buf_.size());
+          buf_ = other.buf_;
+          OPENSSL_cleanse(other.buf_.data(), other.buf_.size());
+      }
+      return *this;
+  }
+
   uint8_t*       data()       noexcept { return buf_.data(); }
   const uint8_t* data() const noexcept { return buf_.data(); }
   constexpr size_t size() const noexcept { return N; }
