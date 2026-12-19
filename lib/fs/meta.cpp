@@ -108,6 +108,7 @@ int fs_readdir(const char* path, void* buf, fuse_fill_dir_t filler,
        (de->d_name[1] == '\0' ||
        (de->d_name[1] == '.' && de->d_name[2] == '\0')))
         continue;
+    if (strcmp(de->d_name, ".leichfs.conf") == 0) continue; // [TODO] Hide internal config file
 
     struct stat st{};
     bool has_stat = false;
