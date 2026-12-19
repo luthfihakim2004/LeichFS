@@ -21,11 +21,12 @@ AAD[40] = magic[8] || be32(version)[4] || be32(chunk_sz)[4] || salt[16] || be64(
 
 The AAD itself is never stored explicitly on disk. It is reconstructed from the header fields and chunk index. So it binds each chunk's ciphertext to:
 
-- File : via `magic` and `salt`
-- Format version: via `version` and `chunk_sz`
+- File-spesific key context : via `salt` (used in HKDF)
+- Format identification : via `magic`
+- Format parameters: via `version` and `chunk_sz`
 - Chunk position : via `chunk_idx`
 
-_This is intentional to prevent chunk-level attacks. See [Chunk](#chunk) section below_
+**Note that `plain_len_be` is not included in the current AAD structure [Future work]**
 
 # File Format
 ## Header
@@ -71,7 +72,7 @@ $$
 P(\text{collision}) \approx \frac{n^2}{2^{65}}
 $$
 
-**Note that n is per `write` syscall and page cache/writeback cache FUSE may merge `write`(s) and reduce n but not guaranteed.**
+**Note that *n* is per `write` syscall and page cache/writeback cache FUSE may merge `write`(s) and reduce *n* but not guaranteed.**
 
 ## Offset formula
 
