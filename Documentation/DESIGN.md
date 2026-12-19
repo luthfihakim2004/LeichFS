@@ -56,6 +56,23 @@ Each chunk stores exactly a single unit of plaintext for up to 65536 bytes (64 K
 
 Nonce is constructed from 8 random bytes returned by `getrandom(2)`, followed by the chunk index encoded as a big-endian 32-bit integer.
 
+```
+nonce = random[8] || be32(chunk_idx)
+```
+
+- Cross-chunk in a single file: nonce will never collide deterministically, since chunk_idx will different for each chunk (at most 2^32 chunks = 256 TiB in a single file)
+- Cross-file chunk: Since per-file key is derived from master key and file_salt in file header, nonce collision only applied in a single file (single pair of file key & chunk_idx)
+
+### Limitations
+
+Each `fs_write` re-encrypts the whole chunk with a fresh `random[8]` and the existing `chunk_idx`. The 64-bit random value is the only component which prevents nonce reuse, such that the birthday bound applies:
+
+$$
+P(\text{collision}) \approx \frac{n^2}{2^{65}}
+$$
+
+**Note that n is per `write` syscall and page cache/writeback cache FUSE may merge `write`(s) and reduce n but not guaranteed.**
+
 ## Offset formula
 
 The byte offset of chunk `i` in the backing file is:
